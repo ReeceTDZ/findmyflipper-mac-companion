@@ -1,0 +1,414 @@
+from getpass import getpass
+import plistlib as plist
+import json
+import logging
+import time
+import uuid
+import pbkdf2
+import requests
+import hashlib
+import hmac
+import base64
+import locale
+from datetime import datetime
+import srp._pysrp as srp
+from cryptography.hazmat.primitives import padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from Crypto.Hash import SHA256
+
+from findmy_gateway.native_apple import device_headers, mac_network_version, uses_native_headers
+
+# Created here so that it is consistent
+USER_ID = uuid.uuid4()
+DEVICE_ID = uuid.uuid4()
+
+# Configure SRP library for compatibility with Apple's implementation
+srp.rfc5054_enable()
+srp.no_username_in_x()
+
+# Disable SSL Warning
+import urllib3
+
+# urllib3.disable_warnings()
+
+ANISETTE_URL = 'http://localhost:6969'  # https://github.com/Dadoum/anisette-v3-server
+GSA_CLIENT_INFO = '<MacBookPro18,3> <Mac OS X;13.4.1;22F8> <com.apple.AOSKit/282 (com.apple.akd/1.0)>'
+GSA_RETRY_STATUS_CODES = {502, 503, 504}
+GSA_MAX_ATTEMPTS = 3
+GSA_RETRY_BACKOFF_SECONDS = 0.5
+logger = logging.getLogger(__name__)
+
+
+def icloud_login_mobileme(username='', password='', second_factor='sms', *, on_challenge=None):
+    if not username:
+        username = getpass('Apple ID: ')
+    if not password:
+        password = getpass('Password: ')
+
+    g = gsa_authenticate(username, password, second_factor, on_challenge=on_challenge)
+    pet = g["t"]["com.apple.gs.idms.pet"]["token"]
+    adsid = g["adsid"]
+
+    data = {
+        "apple-id": username,
+        "delegates": {"com.apple.mobileme": {}},
+        "password": pet,
+        "client-id": str(USER_ID),
+    }
+    data = plist.dumps(data)
+
+    headers = {
+        "X-Apple-ADSID": adsid,
+        "User-Agent": "com.apple.iCloudHelper/282 CFNetwork/1408.0.4 Darwin/22.5.0",
+        "X-Mme-Client-Info": '<MacBookPro18,3> <Mac OS X;13.4.1;22F8> <com.apple.AOSKit/282 (com.apple.accountsd/113)>'
+    }
+    device = generate_anisette_headers()
+    client = device.pop("X-Mme-Client-Info", None)
+    if client:
+        platform = client.rsplit(" <", 1)[0]
+        headers["X-Mme-Client-Info"] = f"{platform} <com.apple.AOSKit/282 (com.apple.accountsd/113)>"
+        headers["User-Agent"] = f"com.apple.iCloudHelper/282 {mac_network_version()}"
+    headers.update(device)
+
+    r = requests.post(
+        "https://setup.icloud.com/setup/iosbuddy/loginDelegates",
+        auth=(username, pet),
+        data=data,
+        headers=headers,
+        verify=True,
+        timeout=15,
+    )
+    r.raise_for_status()
+    try:
+        return plist.loads(r.content)
+    except (plist.InvalidFileException, TypeError, ValueError) as exc:
+        raise RuntimeError("Apple sign-in returned an unreadable Find My session.") from exc
+
+
+def gsa_authenticate(
+    username,
+    passphrase,
+    second_factor="sms",
+    *,
+    on_challenge=None,
+    after_verification=False,
+):
+    # Password is None as we'll provide it later
+    usr = srp.User(username, bytes(), hash_alg=srp.SHA256, ng_type=srp.NG_2048)
+    _, A = usr.start_authentication()
+
+    r = gsa_authenticated_request({"A2k": A, "ps": ["s2k", "s2k_fo"], "u": username, "o": "init"})
+    if r.get("sp") not in ("s2k", "s2k_fo"):
+        raise _apple_sign_in_error(r)
+
+    # Change the password out from under the SRP library, as we couldn't calculate it without the salt.
+    usr.p = encrypt_password(passphrase, r["s"], r["i"], r["sp"] == "s2k_fo")
+
+    M = usr.process_challenge(r["s"], r["B"])
+
+    # Make sure we processed the challenge correctly
+    if M is None:
+        raise RuntimeError("The Apple sign-in challenge was invalid.")
+
+    r = gsa_authenticated_request({"c": r["c"], "M1": M, "u": username, "o": "complete"})
+
+    # Make sure that the server's session key matches our session key (and thus that they are not an imposter)
+    if "M2" not in r or "spd" not in r:
+        raise _apple_sign_in_error(r)
+    usr.verify_session(r["M2"])
+    if not usr.authenticated():
+        raise RuntimeError("Apple’s sign-in response could not be authenticated.")
+
+    spd = decrypt_cbc(usr, r["spd"])
+    # For some reason plistlib doesn't accept it without the header...
+    PLISTHEADER = b"""\
+<?xml version='1.0' encoding='UTF-8'?>
+<!DOCTYPE plist PUBLIC '-//Apple//DTD PLIST 1.0//EN' 'http://www.apple.com/DTDs/PropertyList-1.0.dtd'>
+"""
+    spd = plist.loads(PLISTHEADER + spd)
+
+    status = r.get("Status", {})
+    challenge = status.get("au")
+    if not challenge and status.get("hsc") == 409:
+        challenge = "trustedDeviceSecondaryAuth"
+    if challenge in ("trustedDeviceSecondaryAuth", "secondaryAuth"):
+        if after_verification:
+            raise RuntimeError("Apple is still requesting verification. Start a new sign-in attempt.")
+        identity = spd["adsid"]
+        token = spd["GsIdmsToken"]
+        if isinstance(token, bytes):
+            token = base64.b64encode(token).decode()
+        if on_challenge is not None:
+            on_challenge(str(identity), token)
+            raise RuntimeError("Apple requires two-factor verification.")
+        handler = sms_second_factor if second_factor == "sms" else trusted_second_factor
+        handler(str(identity), token)
+        return gsa_authenticate(username, passphrase, second_factor, after_verification=True)
+    if challenge or "t" not in spd and on_challenge is not None:
+        raise _apple_sign_in_error(r)
+    return spd
+
+
+def _apple_sign_in_error(response):
+    code = response.get("Status", {}).get("ec")
+    detail = f" (Apple error {code})" if isinstance(code, int) and code != 0 else ""
+    return RuntimeError(f"Apple declined this sign-in request{detail}.")
+
+
+def gsa_authenticated_request(parameters):
+    body = {
+        "Header": {"Version": "1.0.1"},
+        "Request": {"cpd": generate_cpd()},
+    }
+    body["Request"].update(parameters)
+
+    headers = {
+        "Content-Type": "text/x-xml-plist",
+        "Accept": "*/*",
+        "User-Agent": "akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0",
+        # Apple started rejecting the legacy Xcode client identifier at the
+        # GrandSlam edge with a 190-byte HTML 503 response in September 2026.
+        "X-MMe-Client-Info": GSA_CLIENT_INFO,
+    }
+
+    client = body["Request"]["cpd"].pop("X-Mme-Client-Info", None)
+    if client:
+        headers["X-MMe-Client-Info"] = client
+        headers["User-Agent"] = f"akd/1.0 {mac_network_version()}"
+    request_body = plist.dumps(body)
+    for attempt in range(GSA_MAX_ATTEMPTS):
+        # requests.post() creates a fresh short-lived Session, so retries do
+        # not remain pinned to the same failing Apple edge connection.
+        resp = requests.post(
+            "https://gsa.apple.com/grandslam/GsService2",
+            headers=headers,
+            data=request_body,
+            verify=True,
+            timeout=5,
+        )
+        if resp.status_code not in GSA_RETRY_STATUS_CODES or attempt == GSA_MAX_ATTEMPTS - 1:
+            break
+
+        delay = GSA_RETRY_BACKOFF_SECONDS * (2 ** attempt)
+        logger.warning(
+            "Apple GSA returned HTTP %s; retrying in %.1f seconds (%s/%s)",
+            resp.status_code,
+            delay,
+            attempt + 1,
+            GSA_MAX_ATTEMPTS - 1,
+        )
+        time.sleep(delay)
+
+    try:
+        parsed_response = plist.loads(resp.content)
+    except (plist.InvalidFileException, TypeError, ValueError) as exc:
+        content_type = resp.headers.get("Content-Type", "<missing>")
+        content_preview = resp.content[:1000]
+        message = (
+            "Apple GSA returned an invalid plist response: "
+            f"HTTP {resp.status_code}; Content-Type: {content_type}; "
+            f"first {len(content_preview)} bytes: {content_preview!r}"
+        )
+        logger.error(message)
+        raise RuntimeError(message) from exc
+
+    return parsed_response["Response"]
+
+
+def generate_cpd():
+    cpd = {
+        # Many of these values are not strictly necessary, but may be tracked by Apple
+        "bootstrap": True,  # All implementations set this to true
+        "icscrec": True,  # Only AltServer sets this to true
+        "pbe": False,  # All implementations explicitly set this to false
+        "prkgen": True,  # I've also seen ckgen
+        "svct": "iCloud",  # In certian circumstances, this can be 'iTunes' or 'iCloud'
+    }
+
+    cpd.update(generate_anisette_headers())
+    return cpd
+
+
+def generate_anisette_headers():
+    if uses_native_headers():
+        return device_headers()
+    try:
+        import pyprovision
+        from ctypes import c_ulonglong
+        import secrets
+        adi = pyprovision.ADI("./anisette/")
+        adi.provisioning_path = "./anisette/"
+        device = pyprovision.Device("./anisette/device.json")
+        if not device.initialized:
+            # Pretend to be a MacBook Pro
+            device.server_friendly_description = "<MacBookPro13,2> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+            device.unique_device_identifier = str(uuid.uuid4()).upper()
+            device.adi_identifier = secrets.token_hex(8).lower()
+            device.local_user_uuid = secrets.token_hex(32).upper()
+        adi.identifier = device.adi_identifier
+        dsid = c_ulonglong(-2).value
+        is_prov = adi.is_machine_provisioned(dsid)
+        if not is_prov:
+            print("provisioning...")
+            provisioning_session = pyprovision.ProvisioningSession(adi, device)
+            provisioning_session.provision(dsid)
+        otp = adi.request_otp(dsid)
+        a = {"X-Apple-I-MD": base64.b64encode(bytes(otp.one_time_password)).decode(),
+             "X-Apple-I-MD-M": base64.b64encode(bytes(otp.machine_identifier)).decode()}
+    except ImportError:
+        print(f'pyprovision is not installed, querying {ANISETTE_URL} for an anisette server')
+        h = json.loads(requests.get(ANISETTE_URL, timeout=5).text)
+        # Keep the complete device identity returned by anisette-v3. Its machine
+        # identifier is provisioned together with the device ID, local-user ID,
+        # serial number, and metadata below. Mixing it with locally generated
+        # UUIDs prevents Apple from trusting the device after successful 2FA.
+        return {
+            "X-Apple-I-MD": h["X-Apple-I-MD"],
+            "X-Apple-I-MD-M": h["X-Apple-I-MD-M"],
+            "X-Apple-I-MD-RINFO": h.get("X-Apple-I-MD-RINFO", "17106176"),
+            "X-Apple-I-MD-LU": h.get("X-Apple-I-MD-LU", ""),
+            "X-Mme-Device-Id": h.get("X-Mme-Device-Id", ""),
+            "X-Apple-I-SRL-NO": h.get("X-Apple-I-SRL-NO", "0"),
+            "X-Apple-I-Client-Time": h.get(
+                "X-Apple-I-Client-Time",
+                datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
+            ),
+            "X-Apple-I-TimeZone": h.get("X-Apple-I-TimeZone", "UTC"),
+            "loc": locale.getdefaultlocale()[0] or "en_US",
+            "X-Apple-Locale": h.get(
+                "X-Apple-Locale", locale.getdefaultlocale()[0] or "en_US"
+            ),
+        }
+    a.update(generate_meta_headers(user_id=USER_ID, device_id=DEVICE_ID))
+    return a
+
+
+def generate_meta_headers(serial="0", user_id=uuid.uuid4(), device_id=uuid.uuid4()):
+    return {
+        "X-Apple-I-Client-Time": datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
+        "X-Apple-I-TimeZone": str(datetime.utcnow().astimezone().tzinfo),
+        "loc": locale.getdefaultlocale()[0] or "en_US",
+        "X-Apple-Locale": locale.getdefaultlocale()[0] or "en_US",
+        "X-Apple-I-MD-RINFO": "17106176",  # either 17106176 or 50660608
+        "X-Apple-I-MD-LU": base64.b64encode(str(user_id).upper().encode()).decode(),
+        "X-Mme-Device-Id": str(device_id).upper(),
+        "X-Apple-I-SRL-NO": serial,  # Serial number
+    }
+
+
+def encrypt_password(password, salt, iterations, hex=False):
+    hash = hashlib.sha256(password.encode("utf-8"))
+    p = hash.hexdigest() if hex else hash.digest()
+    return pbkdf2.PBKDF2(p, salt, iterations, SHA256).read(32)
+
+
+def create_session_key(usr, name):
+    k = usr.get_session_key()
+    if k is None:
+        raise Exception("No session key")
+    return hmac.new(k, name.encode(), hashlib.sha256).digest()
+
+
+def decrypt_cbc(usr, data):
+    extra_data_key = create_session_key(usr, "extra data key:")
+    extra_data_iv = create_session_key(usr, "extra data iv:")
+    # Get only the first 16 bytes of the iv
+    extra_data_iv = extra_data_iv[:16]
+
+    # Decrypt with AES CBC
+    cipher = Cipher(algorithms.AES(extra_data_key), modes.CBC(extra_data_iv))
+    decryptor = cipher.decryptor()
+    data = decryptor.update(data) + decryptor.finalize()
+    # Remove PKCS#7 padding
+    padder = padding.PKCS7(128).unpadder()
+    return padder.update(data) + padder.finalize()
+
+
+def trusted_second_factor(dsid, idms_token):
+    identity_token = base64.b64encode((dsid + ":" + idms_token).encode()).decode()
+
+    headers = {
+        "Content-Type": "text/x-xml-plist",
+        "User-Agent": "Xcode",
+        "Accept": "text/x-xml-plist",
+        "Accept-Language": "en-us",
+        "X-Apple-Identity-Token": identity_token,
+        "X-Apple-App-Info": "com.apple.gs.xcode.auth",
+        "X-Xcode-Version": "11.2 (11B41)",
+        "X-Mme-Client-Info": GSA_CLIENT_INFO,
+    }
+
+    headers.update(generate_anisette_headers())
+
+    # This will trigger the 2FA prompt on trusted devices
+    # We don't care about the response, it's just some HTML with a form for entering the code
+    # Easier to just use a text prompt
+    requests.get(
+        "https://gsa.apple.com/auth/verify/trusteddevice",
+        headers=headers,
+        verify=True,
+        timeout=10,
+    )
+
+    # Prompt for the 2FA code. It's just a string like '123456', no dashes or spaces
+    code = getpass("Enter 2FA code: ")
+    headers["security-code"] = code
+
+    # Send the 2FA code to Apple
+    resp = requests.get(
+        "https://gsa.apple.com/grandslam/GsService2/validate",
+        headers=headers,
+        verify=True,
+        timeout=10,
+    )
+    if resp.ok:
+        print("2FA successful")
+
+
+def sms_second_factor(dsid, idms_token):
+    identity_token = base64.b64encode((dsid + ":" + idms_token).encode()).decode()
+
+    # TODO: Actually do this request to get user prompt data
+    # a = requests.get("https://gsa.apple.com/auth", verify=False)
+    # This request isn't strictly necessary though, 
+    # and most accounts should have their id 1 SMS, if not contribute ;)
+
+    headers = {
+        "User-Agent": "Xcode",
+        "Accept-Language": "en-us",
+        "X-Apple-Identity-Token": identity_token,
+        "X-Apple-App-Info": "com.apple.gs.xcode.auth",
+        "X-Xcode-Version": "11.2 (11B41)",
+        "X-Mme-Client-Info": GSA_CLIENT_INFO,
+    }
+
+    headers.update(generate_anisette_headers())
+
+    # TODO: Actually get the correct id, probably in the above GET
+    body = {"phoneNumber": {"id": 1}, "mode": "sms"}
+
+    # This will send the 2FA code to the user's phone over SMS
+    # We don't care about the response, it's just some HTML with a form for entering the code
+    # Easier to just use a text prompt
+    t = requests.put(
+        "https://gsa.apple.com/auth/verify/phone/",
+        json=body,
+        headers=headers,
+        verify=True,
+        timeout=5
+    )
+    # Prompt for the 2FA code. It's just a string like '123456', no dashes or spaces
+    code = input("Enter 2FA code: ")
+
+    body['securityCode'] = {'code': code}
+
+    # Send the 2FA code to Apple
+    resp = requests.post(
+        "https://gsa.apple.com/auth/verify/phone/securitycode",
+        json=body,
+        headers=headers,
+        verify=True,
+        timeout=5,
+    )
+    if resp.ok:
+        print("2FA successful")
